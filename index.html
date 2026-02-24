@@ -1,0 +1,968 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portage Panic 🛶</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Bungee&display=swap');
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    background: #e8e8e8;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    min-height: 100vh;
+    font-family: 'Share Tech Mono', monospace;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    border: 3px solid #bbb;
+    box-shadow: 0 6px 32px rgba(0,0,0,0.18);
+    max-height: 92vh; max-width: 98vw;
+  }
+  #controls {
+    margin-top: 6px; font-size: 11px; color: #666; text-align: center;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="controls">↑ ↓ ← → MOVE &nbsp;|&nbsp; SPACE PIVOT &nbsp;|&nbsp; CLICK / TAP TO START</div>
+<script>
+'use strict';
+
+// ═══════════════════════════════════════════════════════════════════
+//  PORTAGE PANIC v3
+//  • White background  • 25% slower traffic
+//  • Drawn trees + rocks (immovable, blocking)
+//  • Pivot-barrier rows  • Long forest zones  • 1×2 canoe hitbox
+// ═══════════════════════════════════════════════════════════════════
+
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+const W    = 640;
+const VH   = 704;   // viewport height
+const CELL = 64;
+
+// World is 38 rows tall  (rows 0–37)
+// Row 0  = POOL (win)
+// Rows 37 = START (bottom)
+const WR = 38;
+const WH = WR * CELL;   // 2432 px
+
+canvas.width  = W;
+canvas.height = VH;
+
+// ── Row classification sets ─────────────────────────────────────────
+const TRAFFIC_ROWS = new Set([1,2, 8,9, 11,12, 17,18, 20,21, 27,28, 30,31]);
+const BARRIER_ROWS = new Set([3,10,19,29]);
+const FOREST_ROWS  = new Set([4,5,6,7, 13,14,15,16, 22,23,24,25,26, 32,33,34,35,36]);
+const START_ROW    = 37;
+
+// ── Lane definitions ─────────────────────────────────────────────────
+// Speeds increase as player approaches pool (top).
+// All speeds are ~25% slower than original v2.
+const LANE_DEFS = [
+  // Near start (easy)
+  {row:31, type:'van',   spd: 1.05, count:2, emoji:'🚐'},
+  {row:30, type:'goose', spd:-0.95, count:2, emoji:'🦢'},
+  {row:28, type:'chair', spd:-1.1,  count:2, emoji:'🪑'},
+  {row:27, type:'van',   spd: 1.15, count:2, emoji:'🚐'},
+  {row:21, type:'goose', spd: 1.2,  count:2, emoji:'🦢'},
+  {row:20, type:'chair', spd:-1.25, count:2, emoji:'🪑'},
+  {row:18, type:'van',   spd: 1.35, count:2, emoji:'🚐'},
+  {row:17, type:'goose', spd:-1.3,  count:2, emoji:'🦆'},
+  {row:12, type:'chair', spd: 1.4,  count:2, emoji:'🪑'},
+  {row:11, type:'van',   spd:-1.45, count:2, emoji:'🚐'},
+  {row:9,  type:'goose', spd: 1.6,  count:2, emoji:'🦢'},
+  {row:8,  type:'chair', spd:-1.65, count:2, emoji:'🪑'},
+  // Near pool (hardest)
+  {row:2,  type:'van',   spd: 1.75, count:2, emoji:'🚐'},
+  {row:1,  type:'goose', spd:-1.7,  count:2, emoji:'🦆'},
+];
+
+// Obstacle physical sizes for collision
+const OBS_DIMS = { van:{w:72,h:38}, goose:{w:40,h:40}, chair:{w:44,h:44} };
+const OBS_SZ   = { van:33, goose:29, chair:27 };
+
+// ── Pivot barrier definitions ────────────────────────────────────────
+// gapW = 80px  →  pivot canoe (44px wide) fits, horizontal (116px) does NOT
+const BARRIER_DEFS = [
+  {row:29, gapCX:520, gapW:80},   // first encountered (from bottom)
+  {row:19, gapCX:360, gapW:80},
+  {row:10, gapCX:200, gapW:80},
+  {row:3,  gapCX:440, gapW:80},   // last before pool
+];
+
+// ── Forest obstacle positions ─────────────────────────────────────────
+// Zones 4→1 (first→last encountered).  2-3 obstacles per row.
+// All gaps are verified ≥ 120px for horizontal canoe (116px wide).
+const FOREST_DEFS = [
+  // ── Zone 4, rows 32–36 (FIRST encountered, easiest) ─ 2 per row
+  {row:36, cx:160, t:'tree'}, {row:36, cx:480, t:'tree'},
+  {row:35, cx:100, t:'rock'}, {row:35, cx:460, t:'tree'},
+  {row:34, cx:220, t:'tree'}, {row:34, cx:520, t:'rock'},
+  {row:33, cx:160, t:'rock'}, {row:33, cx:440, t:'tree'},
+  {row:32, cx:140, t:'tree'}, {row:32, cx:480, t:'rock'},
+  // ── Zone 3, rows 22–26 ─ 2 per row
+  {row:26, cx:200, t:'tree'}, {row:26, cx:520, t:'rock'},
+  {row:25, cx:160, t:'rock'}, {row:25, cx:460, t:'tree'},
+  {row:24, cx:100, t:'tree'}, {row:24, cx:400, t:'rock'},
+  {row:23, cx:180, t:'rock'}, {row:23, cx:480, t:'tree'},
+  {row:22, cx:140, t:'tree'}, {row:22, cx:460, t:'rock'},
+  // ── Zone 2, rows 13–16 ─ includes one 3-obstacle row
+  {row:16, cx:96,  t:'tree'}, {row:16, cx:320, t:'rock'}, {row:16, cx:544, t:'tree'},
+  {row:15, cx:180, t:'tree'}, {row:15, cx:500, t:'rock'},
+  {row:14, cx:100, t:'rock'}, {row:14, cx:420, t:'tree'},
+  {row:13, cx:200, t:'tree'}, {row:13, cx:520, t:'rock'},
+  // ── Zone 1, rows 4–7 (LAST encountered, hardest) ─ two 3-obstacle rows
+  {row:7,  cx:96,  t:'rock'}, {row:7,  cx:320, t:'tree'}, {row:7,  cx:544, t:'rock'},
+  {row:6,  cx:160, t:'tree'}, {row:6,  cx:480, t:'rock'},
+  {row:5,  cx:220, t:'rock'}, {row:5,  cx:500, t:'tree'},
+  {row:4,  cx:96,  t:'tree'}, {row:4,  cx:320, t:'rock'}, {row:4,  cx:544, t:'tree'},
+];
+// 3-obstacle rows (cx=96,320,544): edge gaps = 74px (pivot only),
+// centre gaps = 180px each (both orientations). Always navigable.
+
+// ── Hitbox: 1×2 canoe ────────────────────────────────────────────────
+// Horizontal: 116 × 44 px   Vertical: 44 × 116 px
+const HB = { horiz:{hw:58,hh:22}, vert:{hw:22,hh:58} };
+const SPEED_N = 3.0;   // normal speed
+const SPEED_P = 1.5;   // pivot speed (50% penalty)
+
+// ═══════════════════════════════════════════════════════════════════
+//  GAME STATE
+// ═══════════════════════════════════════════════════════════════════
+let state     = 'start';
+let score     = 0;
+let bestScore = 0;
+let cameraY   = WH - VH;
+let player, obstacles, immovables;
+let deathParticles = [];
+let deathSpawned   = false;
+
+// ── Input ─────────────────────────────────────────────────────────
+const keys = {};
+document.addEventListener('keydown', e => {
+  const was = keys[e.code];
+  keys[e.code] = true;
+  if (!was) onKeyPress(e.code);
+  if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))
+    e.preventDefault();
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+canvas.addEventListener('click', () => { if (state !== 'playing') startGame(); });
+
+let tx=0, ty=0;
+canvas.addEventListener('touchstart', e => {
+  tx=e.touches[0].clientX; ty=e.touches[0].clientY; e.preventDefault();
+}, {passive:false});
+canvas.addEventListener('touchend', e => {
+  const dx=e.changedTouches[0].clientX-tx, dy=e.changedTouches[0].clientY-ty;
+  if (state !== 'playing') { startGame(); return; }
+  if (Math.abs(dx)<12 && Math.abs(dy)<12) { doTogglePivot(); return; }
+  simKey(Math.abs(dx)>Math.abs(dy) ? (dx>0?'ArrowRight':'ArrowLeft') : (dy>0?'ArrowDown':'ArrowUp'));
+  e.preventDefault();
+}, {passive:false});
+function simKey(c) { keys[c]=true; setTimeout(()=>{keys[c]=false;},130); }
+
+function onKeyPress(c) {
+  if (state==='start')                         { startGame(); return; }
+  if (state==='gameover'||state==='victory')   { if(['Space','Enter','KeyR'].includes(c)) startGame(); return; }
+  if (state==='playing' && c==='Space')        doTogglePivot();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  INIT
+// ═══════════════════════════════════════════════════════════════════
+function startGame() {
+  state    = 'playing';
+  score    = 0;
+  cameraY  = WH - VH;
+  deathSpawned = false;
+  player   = { x:W/2, y:START_ROW*CELL+CELL/2, pivoted:false, flashTimer:0 };
+  initObstacles();
+  immovables = buildImmovables();
+}
+
+function initObstacles() {
+  obstacles = [];
+  for (const l of LANE_DEFS) {
+    const slot = W / l.count;
+    for (let i=0; i<l.count; i++) {
+      const d = OBS_DIMS[l.type];
+      obstacles.push({
+        x: i*slot + slot/2 + (Math.random()-0.5)*6,
+        y: l.row*CELL + CELL/2,
+        w: d.w, h: d.h, spd: l.spd,
+        type: l.type, emoji: l.emoji,
+      });
+    }
+  }
+}
+
+function buildImmovables() {
+  const out = [];
+  // Forest trees & rocks (44×44 collision box centred on cx,cy)
+  for (const d of FOREST_DEFS) {
+    const cy = d.row*CELL + CELL/2;
+    out.push({ x:d.cx-22, y:cy-22, w:44, h:44, type:d.t, cx:d.cx, cy });
+  }
+  // Pivot barrier walls (full CELL height, gap left open)
+  for (const b of BARRIER_DEFS) {
+    const y0=b.row*CELL, gL=b.gapCX-b.gapW/2, gR=b.gapCX+b.gapW/2;
+    if (gL>0) out.push({x:0,  y:y0, w:gL,   h:CELL, type:'barrier', gapCX:b.gapCX, gapW:b.gapW});
+    if (gR<W) out.push({x:gR, y:y0, w:W-gR, h:CELL, type:'barrier', gapCX:b.gapCX, gapW:b.gapW});
+  }
+  return out;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  PLAYER
+// ═══════════════════════════════════════════════════════════════════
+function curHB()    { return player.pivoted ? HB.vert : HB.horiz; }
+function getHitbox(){ const {hw,hh}=curHB(); return {x:player.x-hw,y:player.y-hh,w:hw*2,h:hh*2}; }
+function clamp()    { const {hw,hh}=curHB(); player.x=Math.max(hw,Math.min(W-hw,player.x)); player.y=Math.max(hh,Math.min(WH-hh,player.y)); }
+
+function aabb(ax,ay,aw,ah,bx,by,bw,bh) {
+  return ax<bx+bw && ax+aw>bx && ay<by+bh && ay+ah>by;
+}
+function immCollide() {
+  const {x,y,w,h}=getHitbox();
+  const ix=x+4,iy=y+4,iw=w-8,ih=h-8;
+  for (const o of immovables) if (aabb(ix,iy,iw,ih,o.x,o.y,o.w,o.h)) return true;
+  return false;
+}
+
+function doTogglePivot() {
+  player.pivoted    = !player.pivoted;
+  player.flashTimer = 14;
+  clamp();
+  // Revert if the new orientation immediately overlaps something immovable
+  if (immCollide()) { player.pivoted = !player.pivoted; player.flashTimer = 0; }
+}
+
+function updatePlayer(dt) {
+  const spd = player.pivoted ? SPEED_P : SPEED_N;
+  const dx  = ((keys['ArrowRight']?1:0)-(keys['ArrowLeft']?1:0))*spd*dt;
+  const dy  = ((keys['ArrowDown']?1:0) -(keys['ArrowUp']?1:0))*spd*dt;
+  // Axis-separated movement so player slides along obstacles
+  if (dx !== 0) { player.x += dx; clamp(); if (immCollide()) player.x -= dx; }
+  if (dy !== 0) { player.y += dy; clamp(); if (immCollide()) player.y -= dy; }
+  clamp();
+  if (player.flashTimer > 0) player.flashTimer--;
+}
+
+function checkMovingCollision() {
+  const {x,y,w,h}=getHitbox();
+  const ix=x+5,iy=y+5,iw=w-10,ih=h-10;
+  for (const o of obstacles)
+    if (aabb(ix,iy,iw,ih, o.x-o.w/2, o.y-o.h/2, o.w, o.h)) return true;
+  return false;
+}
+function checkWin() { return getHitbox().y < CELL; }
+
+function updateObstacles(dt) {
+  for (const o of obstacles) {
+    o.x += o.spd * dt;
+    const pad = o.w + 24;
+    if (o.spd>0 && o.x>W+pad) o.x=-pad;
+    if (o.spd<0 && o.x<-pad)  o.x=W+pad;
+  }
+}
+
+function updateCamera() {
+  const tgt = player.y - VH*0.58;
+  cameraY  += (tgt - cameraY) * 0.12;
+  cameraY   = Math.max(0, Math.min(WH-VH, cameraY));
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  DRAW HELPERS
+// ═══════════════════════════════════════════════════════════════════
+function ft(s,x,y,sz,col,al='center') {
+  ctx.fillStyle=col; ctx.font=`${sz}px 'Share Tech Mono',monospace`;
+  ctx.textAlign=al; ctx.textBaseline='middle'; ctx.fillText(s,x,y);
+}
+function bt(s,x,y,sz,col,al='center') {
+  ctx.fillStyle=col; ctx.font=`bold ${sz}px 'Bungee','Share Tech Mono',monospace`;
+  ctx.textAlign=al; ctx.textBaseline='middle'; ctx.fillText(s,x,y);
+}
+function em(e,x,y,sz) {
+  ctx.font=`${sz}px serif`; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(e,x,y);
+}
+function rr(x,y,w,h,r,fill,stroke,lw=1.5) {
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x,y,w,h,r); else ctx.rect(x,y,w,h);
+  if (fill)   { ctx.fillStyle=fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle=stroke; ctx.lineWidth=lw; ctx.stroke(); }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  CANVAS-DRAWN TREE
+// ═══════════════════════════════════════════════════════════════════
+function drawTree(x, y) {
+  // Shadow on ground
+  ctx.fillStyle = 'rgba(0,0,0,0.10)';
+  ctx.beginPath(); ctx.ellipse(x, y+14, 20, 8, 0, 0, Math.PI*2); ctx.fill();
+  // Trunk
+  ctx.fillStyle   = '#6D4C41';
+  ctx.strokeStyle = '#4E342E';
+  ctx.lineWidth   = 1;
+  ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x-5, y+3, 10, 20, 2) : ctx.rect(x-5, y+3, 10, 20);
+  ctx.fill(); ctx.stroke();
+  // Dark back layer of crown
+  ctx.fillStyle = '#1B5E20';
+  ctx.beginPath(); ctx.arc(x, y-2, 25, 0, Math.PI*2); ctx.fill();
+  // Main crown
+  ctx.fillStyle   = '#2E7D32';
+  ctx.strokeStyle = '#1B5E20';
+  ctx.lineWidth   = 1.5;
+  ctx.beginPath(); ctx.arc(x, y-5, 23, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+  // Secondary crown lobe (left)
+  ctx.fillStyle = '#388E3C';
+  ctx.beginPath(); ctx.arc(x-13, y-2, 15, 0, Math.PI*2); ctx.fill();
+  // Highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  ctx.beginPath(); ctx.arc(x-9, y-12, 9, 0, Math.PI*2); ctx.fill();
+  // Trunk bark lines
+  ctx.strokeStyle = 'rgba(60,30,15,0.4)';
+  ctx.lineWidth   = 1;
+  ctx.beginPath(); ctx.moveTo(x-2, y+6); ctx.lineTo(x-1, y+20); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x+3, y+8); ctx.lineTo(x+2, y+22); ctx.stroke();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  CANVAS-DRAWN ROCK
+// ═══════════════════════════════════════════════════════════════════
+function drawRock(x, y) {
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.12)';
+  ctx.beginPath(); ctx.ellipse(x, y+16, 24, 7, 0, 0, Math.PI*2); ctx.fill();
+  // Base rock body
+  ctx.fillStyle   = '#78909C';
+  ctx.strokeStyle = '#546E7A';
+  ctx.lineWidth   = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(x-22, y+8);
+  ctx.bezierCurveTo(x-24, y-4, x-14, y-16, x-2, y-18);
+  ctx.bezierCurveTo(x+12, y-20, x+24, y-8, x+22, y+8);
+  ctx.bezierCurveTo(x+22, y+16, x+14, y+20, x, y+20);
+  ctx.bezierCurveTo(x-14, y+20, x-22, y+16, x-22, y+8);
+  ctx.fill(); ctx.stroke();
+  // Mid-tone face
+  ctx.fillStyle = '#90A4AE';
+  ctx.beginPath();
+  ctx.moveTo(x-14, y+4);
+  ctx.bezierCurveTo(x-15, y-6, x-6, y-14, x+4, y-14);
+  ctx.bezierCurveTo(x+14, y-14, x+18, y-4, x+16, y+6);
+  ctx.bezierCurveTo(x+10, y+12, x-8, y+12, x-14, y+4);
+  ctx.fill();
+  // Highlight speck
+  ctx.fillStyle = 'rgba(255,255,255,0.28)';
+  ctx.beginPath(); ctx.ellipse(x-8, y-6, 6, 4, -0.4, 0, Math.PI*2); ctx.fill();
+  // Crack detail
+  ctx.strokeStyle = 'rgba(60,80,90,0.35)';
+  ctx.lineWidth   = 1;
+  ctx.beginPath(); ctx.moveTo(x+2, y-10); ctx.lineTo(x+6, y-2); ctx.lineTo(x+2, y+4); ctx.stroke();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  PIVOT BARRIER (drawn in world-space)
+// ═══════════════════════════════════════════════════════════════════
+function drawPivotBarrier(row, gapCX, gapW) {
+  const ry  = row * CELL;
+  const gL  = gapCX - gapW/2;
+  const gR  = gapCX + gapW/2;
+  const bY  = ry + (CELL-20)/2;
+  const bH  = 20;
+
+  function beam(bx, bw) {
+    if (bw <= 0) return;
+    ctx.save();
+    ctx.fillStyle = '#FFB300';
+    ctx.fillRect(bx, bY, bw, bH);
+    // Clip for hazard stripes
+    ctx.beginPath(); ctx.rect(bx, bY, bw, bH); ctx.clip();
+    for (let sx=bx-bH; sx<bx+bw+bH; sx+=bH*1.55) {
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      ctx.beginPath();
+      ctx.moveTo(sx, bY);    ctx.lineTo(sx+bH, bY);
+      ctx.lineTo(sx, bY+bH); ctx.lineTo(sx-bH, bY+bH);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+    ctx.strokeStyle = '#E65100'; ctx.lineWidth = 2;
+    ctx.strokeRect(bx, bY, bw, bH);
+    // End-cap posts
+    ctx.fillStyle = '#E65100';
+    ctx.fillRect(bx, bY-4, 6, bH+8);
+    ctx.fillRect(bx+bw-6, bY-4, 6, bH+8);
+  }
+
+  beam(0,  gL);
+  beam(gR, W-gR);
+
+  // Gap visual: green arrows pointing through
+  ctx.fillStyle    = '#2E7D32';
+  ctx.font         = 'bold 13px monospace';
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('▼', gapCX, ry + 9);
+  ctx.fillText('▲', gapCX, ry + CELL - 9);
+
+  // "↕ PIVOT" label
+  ctx.fillStyle = '#0277BD';
+  ctx.font      = 'bold 11px monospace';
+  ctx.fillText('↕ PIVOT', gapCX, ry + CELL/2);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  BACKGROUND (world-space)
+// ═══════════════════════════════════════════════════════════════════
+function drawBackground() {
+  // White base
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, WH);
+
+  // ── Pool row 0 ──
+  ctx.fillStyle = '#E3F2FD';
+  ctx.fillRect(0, 0, W, CELL);
+  ctx.save(); ctx.shadowColor='#1565C0'; ctx.shadowBlur=16;
+  ctx.fillStyle = '#1976D2';
+  ctx.beginPath(); ctx.ellipse(W/2,CELL/2,172,28,0,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle='#64B5F6'; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.ellipse(W/2,CELL/2,172,28,0,0,Math.PI*2); ctx.stroke();
+  ctx.strokeStyle='rgba(100,181,246,0.22)'; ctx.lineWidth=10;
+  ctx.beginPath(); ctx.ellipse(W/2,CELL/2,182,38,0,0,Math.PI*2); ctx.stroke();
+  // Water shimmer
+  ctx.fillStyle='rgba(200,230,255,0.3)';
+  ctx.beginPath(); ctx.ellipse(W/2-52,CELL/2-7,54,12,-0.4,0,Math.PI*2); ctx.fill();
+  ft('✨  DISAPPOINTING ABOVE-GROUND POOL  ✨', W/2, CELL/2+22, 10, '#1565C0');
+
+  // ── Traffic lanes ──
+  for (const l of LANE_DEFS) {
+    const ty = l.row * CELL;
+    ctx.fillStyle = '#EFEFEF';
+    ctx.fillRect(0, ty, W, CELL);
+    // Road edges
+    ctx.strokeStyle='#D0D0D0'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(0,ty);      ctx.lineTo(W,ty);      ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0,ty+CELL); ctx.lineTo(W,ty+CELL); ctx.stroke();
+    // Yellow centre dashes
+    ctx.save();
+    ctx.strokeStyle='#FFC107'; ctx.lineWidth=2.5; ctx.setLineDash([16,20]);
+    ctx.beginPath(); ctx.moveTo(0,ty+CELL/2); ctx.lineTo(W,ty+CELL/2); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+    // Directional arrow watermarks
+    ctx.fillStyle='rgba(0,0,0,0.07)';
+    ctx.font='14px monospace'; ctx.textBaseline='middle';
+    for (let ax=30; ax<W; ax+=80) {
+      ctx.textAlign='center';
+      ctx.fillText(l.spd>0?'▶':'◀', ax, ty+CELL/2);
+    }
+  }
+
+  // ── Forest zones ──
+  for (const row of FOREST_ROWS) {
+    ctx.fillStyle='#E8F5E9';
+    ctx.fillRect(0, row*CELL, W, CELL);
+    // Grass tufts
+    for (let gx=4; gx<W; gx+=11) {
+      const gh=8+(gx%7), gy=row*CELL+CELL/2;
+      ctx.strokeStyle=`rgba(40,${120+gx%60},40,0.45)`; ctx.lineWidth=1.5;
+      ctx.beginPath(); ctx.moveTo(gx,gy+8); ctx.lineTo(gx-1,gy+8-gh); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(gx+4,gy+8); ctx.lineTo(gx+5,gy+8-gh+2); ctx.stroke();
+    }
+  }
+
+  // ── Barrier rows background (amber tint) ──
+  for (const row of BARRIER_ROWS) {
+    ctx.fillStyle='#FFF8E1';
+    ctx.fillRect(0, row*CELL, W, CELL);
+  }
+
+  // ── Start zone ──
+  ctx.fillStyle='#FFFDE7';
+  ctx.fillRect(0, START_ROW*CELL, W, CELL);
+  ft('🚀  START HERE  ─  REACH THE POOL  ─  PORTAGE OR DIE  🚀',
+     W/2, START_ROW*CELL+CELL/2, 11, '#E65100');
+
+  // Row dividers
+  ctx.strokeStyle='rgba(0,0,0,0.055)'; ctx.lineWidth=1;
+  for (let r=0; r<=WR; r++) {
+    ctx.beginPath(); ctx.moveTo(0,r*CELL); ctx.lineTo(W,r*CELL); ctx.stroke();
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  DRAW IMMOVABLES (trees, rocks, barriers) — world-space
+// ═══════════════════════════════════════════════════════════════════
+function drawImmovables() {
+  // Trees and rocks
+  for (const o of immovables) {
+    if      (o.type==='tree') drawTree(o.cx, o.cy);
+    else if (o.type==='rock') drawRock(o.cx, o.cy);
+  }
+  // Pivot barriers
+  for (const b of BARRIER_DEFS) drawPivotBarrier(b.row, b.gapCX, b.gapW);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  DRAW MOVING OBSTACLES — world-space
+// ═══════════════════════════════════════════════════════════════════
+function drawObstacles() {
+  for (const o of obstacles) {
+    ctx.save();
+    ctx.translate(o.x, o.y);
+    // Subtle drop shadow disc
+    ctx.fillStyle='rgba(0,0,0,0.12)';
+    const br=OBS_SZ[o.type]*0.55;
+    ctx.beginPath();
+    ctx.ellipse(0,3, o.type==='van'?br*1.5:br, br*0.85, 0,0,Math.PI*2);
+    ctx.fill();
+    if (o.spd<0) ctx.scale(-1,1);
+    em(o.emoji, 0, 1, OBS_SZ[o.type]);
+    // Speed streaks for fast vans
+    if (o.type==='van' && Math.abs(o.spd)>1.5) {
+      const dir=o.spd>0?-1:1;
+      ctx.scale(dir,1);
+      for (let s=1; s<=3; s++) {
+        ctx.globalAlpha=0.35/s; ctx.strokeStyle='rgba(255,140,50,0.7)'; ctx.lineWidth=1.5;
+        const ox=o.w/2+s*9;
+        ctx.beginPath(); ctx.moveTo(ox,-10); ctx.lineTo(ox+10,-10); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(ox,  0); ctx.lineTo(ox+14,  0); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(ox, 10); ctx.lineTo(ox+10, 10); ctx.stroke();
+      }
+      ctx.globalAlpha=1;
+    }
+    ctx.restore();
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  DRAW PLAYER — world-space
+// ═══════════════════════════════════════════════════════════════════
+function drawPlayer() {
+  const {x,y,pivoted,flashTimer}=player;
+  ctx.save(); ctx.translate(x,y);
+  if (flashTimer>0 && flashTimer%3<2) { ctx.shadowColor='#0288D1'; ctx.shadowBlur=22; }
+
+  // Shadow on ground
+  ctx.fillStyle='rgba(0,0,0,0.15)';
+  ctx.beginPath();
+  if (pivoted) ctx.ellipse(0,18,14,6,0,0,Math.PI*2);
+  else         ctx.ellipse(0,18,50,9,0,0,Math.PI*2);
+  ctx.fill();
+
+  if (pivoted) {
+    // Vertical canoe
+    ctx.fillStyle='#7C4C18'; ctx.strokeStyle='#C8922A'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.ellipse(0,0,16,52,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle='rgba(200,146,42,0.4)'; ctx.lineWidth=1;
+    for (let gy=-40; gy<=40; gy+=16) {
+      const hw=Math.sqrt(Math.max(0,1-(gy*gy)/(52*52)))*16;
+      ctx.beginPath(); ctx.moveTo(-hw*.85,gy); ctx.lineTo(hw*.85,gy); ctx.stroke();
+    }
+    ctx.fillStyle='#C8922A';
+    ctx.beginPath(); ctx.arc(0,-52,3,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(0, 52,3,0,Math.PI*2); ctx.fill();
+    ctx.shadowBlur=0;
+    em('🧍',0,4,20);
+    ctx.fillStyle='#0277BD'; ctx.font='bold 9px monospace';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('↕ PIVOT', 0, -68);
+  } else {
+    // Horizontal canoe
+    ctx.fillStyle='#7C4C18'; ctx.strokeStyle='#C8922A'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.ellipse(0,0,52,16,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle='rgba(200,146,42,0.4)'; ctx.lineWidth=1;
+    for (let gx=-40; gx<=40; gx+=16) {
+      const hh=Math.sqrt(Math.max(0,1-(gx*gx)/(52*52)))*16;
+      ctx.beginPath(); ctx.moveTo(gx,-hh*.85); ctx.lineTo(gx,hh*.85); ctx.stroke();
+    }
+    ctx.fillStyle='#C8922A';
+    ctx.beginPath(); ctx.arc(-52,0,3,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc( 52,0,3,0,Math.PI*2); ctx.fill();
+    ctx.shadowBlur=0;
+    em('🧍',0,4,20);
+  }
+  ctx.restore();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  HUD  (viewport-space, drawn AFTER ctx.restore)
+// ═══════════════════════════════════════════════════════════════════
+function drawHUD() {
+  // Top bar
+  ctx.fillStyle='rgba(255,255,255,0.94)'; ctx.fillRect(0,0,W,24);
+  ctx.strokeStyle='#DDD'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(0,24); ctx.lineTo(W,24); ctx.stroke();
+  ft(`SCORE: ${score}   BEST: ${bestScore}`, 8, 12, 13, '#1565C0', 'left');
+  const ms = player.pivoted ? '↕ PIVOT [SPACE→normal]' : '↔ CANOE [SPACE→pivot]';
+  ft(ms, W-8, 12, 13, player.pivoted?'#0277BD':'#E65100', 'right');
+
+  // Flashing "PIVOT!" hint when player is at/near a barrier
+  const pr = Math.floor(player.y / CELL);
+  if ((BARRIER_ROWS.has(pr)||BARRIER_ROWS.has(pr-1)) && !player.pivoted) {
+    if (Math.floor(Date.now()/380)%2===0) {
+      rr(W/2-100,28,200,22,5,'#FFF9C4','#FBC02D',1.5);
+      ft('↕  PIVOT TO PASS BARRIER!', W/2, 39, 12, '#E65100');
+    }
+  }
+
+  // Progress bar
+  const pct = Math.max(0, Math.min(1, 1-player.y/WH));
+  ctx.fillStyle='rgba(255,255,255,0.94)'; ctx.fillRect(0,VH-24,W,24);
+  ctx.strokeStyle='#DDD'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(0,VH-24); ctx.lineTo(W,VH-24); ctx.stroke();
+  const gr=ctx.createLinearGradient(0,0,W,0);
+  gr.addColorStop(0,'#2196F3'); gr.addColorStop(1,'#4CAF50');
+  ctx.fillStyle=gr; ctx.fillRect(2,VH-22,(W-4)*pct,20);
+  em('🏊', W-16, VH-12, 15);
+  ctx.fillStyle='rgba(20,20,20,0.72)'; ctx.font='11px monospace';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(`${Math.round(pct*100)}%  to pool`, W/2, VH-12);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  CANVAS-DRAWN DISAPPOINTED OWL
+//  cx,cy = centre of HEAD circle
+// ═══════════════════════════════════════════════════════════════════
+function drawOwl(cx, cy) {
+  ctx.save();
+  // ── Body ──
+  ctx.fillStyle='#5D4037'; ctx.strokeStyle='#3E2723'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.ellipse(cx,cy+90,55,70,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  // ── Wings ──
+  ctx.fillStyle='#4E342E'; ctx.strokeStyle='#3E2723'; ctx.lineWidth=1.5;
+  function wing(flip) {
+    const s=flip?-1:1;
+    ctx.beginPath();
+    ctx.moveTo(cx+s*55, cy+30);
+    ctx.bezierCurveTo(cx+s*105,cy+5, cx+s*92,cy+98, cx+s*53,cy+155);
+    ctx.lineTo(cx+s*53,cy+95);
+    ctx.bezierCurveTo(cx+s*70,cy+65, cx+s*68,cy+44, cx+s*55,cy+30);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  wing(false); wing(true);
+  // Wing feather lines
+  ctx.strokeStyle='rgba(100,60,30,0.5)'; ctx.lineWidth=1.2;
+  for (let f=0; f<6; f++) {
+    const wy=cy+50+f*18;
+    ctx.beginPath(); ctx.moveTo(cx-53,wy); ctx.bezierCurveTo(cx-76,wy+5,cx-72,wy+13,cx-55,wy+15); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx+53,wy); ctx.bezierCurveTo(cx+76,wy+5,cx+72,wy+13,cx+55,wy+15); ctx.stroke();
+  }
+  // ── Belly ──
+  ctx.fillStyle='#A1887F';
+  ctx.beginPath(); ctx.ellipse(cx,cy+100,28,46,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(60,35,15,0.28)';
+  for (let s=0; s<12; s++) {
+    ctx.beginPath();
+    ctx.ellipse(cx+((s*31-14)%40)-20, cy+62+(s*18%62), 3.5,2.5,.5,0,Math.PI*2);
+    ctx.fill();
+  }
+  // ── Neck ──
+  ctx.fillStyle='#5D4037';
+  ctx.beginPath(); ctx.ellipse(cx,cy+14,40,24,0,0,Math.PI*2); ctx.fill();
+  // ── Head ──
+  ctx.fillStyle='#5D4037'; ctx.strokeStyle='#3E2723'; ctx.lineWidth=2.5;
+  ctx.beginPath(); ctx.arc(cx,cy-18,60,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  // ── Ear tufts ──
+  ctx.fillStyle='#4E342E'; ctx.strokeStyle='#3E2723'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(cx-44,cy-70); ctx.lineTo(cx-32,cy-96); ctx.lineTo(cx-18,cy-68); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx+44,cy-70); ctx.lineTo(cx+32,cy-96); ctx.lineTo(cx+18,cy-68); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle='#795548'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(cx-37,cy-72); ctx.lineTo(cx-32,cy-92); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx+37,cy-72); ctx.lineTo(cx+32,cy-92); ctx.stroke();
+  // ── Facial disc ──
+  ctx.fillStyle='#8D6E63'; ctx.strokeStyle='#6D4C41'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.ellipse(cx,cy-15,48,52,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#A1887F';
+  ctx.beginPath(); ctx.ellipse(cx,cy-13,40,44,0,0,Math.PI*2); ctx.fill();
+  // ── Eyes ──
+  const ELX=cx-21, ERX=cx+21, EY=cy-20;
+  // Outer rings
+  ctx.fillStyle='#1A0C02'; ctx.strokeStyle='#0A0400'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(ELX,EY,21,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(ERX,EY,21,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  // Amber iris
+  ctx.fillStyle='#F57F17';
+  ctx.beginPath(); ctx.arc(ELX,EY,15,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(ERX,EY,15,0,Math.PI*2); ctx.fill();
+  // Iris detail
+  ctx.strokeStyle='rgba(200,120,0,0.45)'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.arc(ELX,EY,10,0,Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(ERX,EY,10,0,Math.PI*2); ctx.stroke();
+  ctx.strokeStyle='rgba(160,80,0,0.3)'; ctx.lineWidth=0.8;
+  for (let a=0; a<Math.PI*2; a+=Math.PI/7) {
+    for (const ex of [ELX,ERX]) {
+      ctx.beginPath(); ctx.moveTo(ex+Math.cos(a)*8,EY+Math.sin(a)*8);
+      ctx.lineTo(ex+Math.cos(a)*14,EY+Math.sin(a)*14); ctx.stroke();
+    }
+  }
+  // Pupils
+  ctx.fillStyle='#050100';
+  ctx.beginPath(); ctx.arc(ELX,EY+1,8,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(ERX,EY+1,8,0,Math.PI*2); ctx.fill();
+  // Highlights
+  ctx.fillStyle='rgba(255,255,255,0.82)';
+  ctx.beginPath(); ctx.arc(ELX-5,EY-5,4,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(ELX+3,EY-1,2,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(ERX-5,EY-5,4,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(ERX+3,EY-1,2,0,Math.PI*2); ctx.fill();
+  // ── DISAPPOINTED BROWS (slope DOWN toward nose) ──
+  ctx.strokeStyle='#1A0C02'; ctx.lineWidth=7; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(ELX-23,EY-26); ctx.lineTo(ELX+12,EY-14); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(ERX+23,EY-26); ctx.lineTo(ERX-12,EY-14); ctx.stroke();
+  ctx.strokeStyle='#5D4037'; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.moveTo(ELX-22,EY-27); ctx.lineTo(ELX+11,EY-15); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(ERX+22,EY-27); ctx.lineTo(ERX-11,EY-15); ctx.stroke();
+  // Nose-bridge furrow
+  ctx.strokeStyle='rgba(10,4,0,0.55)'; ctx.lineWidth=2.5;
+  ctx.beginPath(); ctx.moveTo(cx-7,EY-8); ctx.lineTo(cx-3,EY+2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx+7,EY-8); ctx.lineTo(cx+3,EY+2); ctx.stroke();
+  // ── Beak ──
+  ctx.fillStyle='#FFA000'; ctx.strokeStyle='#FF6F00'; ctx.lineWidth=1.5;
+  ctx.beginPath();
+  ctx.moveTo(cx-10,cy-4); ctx.lineTo(cx+10,cy-4); ctx.lineTo(cx,cy+12);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle='#FF6F00'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(cx,cy-4); ctx.lineTo(cx,cy+12); ctx.stroke();
+  // ── Frown (curve bows DOWN = sad) ──
+  ctx.strokeStyle='#2A1205'; ctx.lineWidth=3.5; ctx.lineCap='round';
+  ctx.beginPath();
+  ctx.moveTo(cx-13,cy+19); ctx.quadraticCurveTo(cx, cy+30, cx+13, cy+19);
+  ctx.stroke();
+  ctx.lineWidth=2.2;
+  ctx.beginPath(); ctx.moveTo(cx-13,cy+19); ctx.lineTo(cx-16,cy+23); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx+13,cy+19); ctx.lineTo(cx+16,cy+23); ctx.stroke();
+  // ── Talons ──
+  ctx.strokeStyle='#FFA000'; ctx.lineWidth=3; ctx.lineCap='round';
+  for (let t=-1; t<=1; t++) {
+    ctx.beginPath(); ctx.moveTo(cx-24+t*10,cy+158); ctx.lineTo(cx-24+t*11,cy+172+Math.abs(t)*3); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx+24+t*10,cy+158); ctx.lineTo(cx+24+t*11,cy+172+Math.abs(t)*3); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  START SCREEN
+// ═══════════════════════════════════════════════════════════════════
+function drawStartScreen() {
+  ctx.fillStyle='#FAFAFA'; ctx.fillRect(0,0,W,VH);
+
+  // Title
+  ctx.shadowColor='#1565C0'; ctx.shadowBlur=14;
+  ctx.fillStyle='#1565C0'; ctx.font='bold 68px "Bungee",monospace';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText('PORTAGE', W/2, VH/2-128);
+  ctx.shadowColor='#BF360C'; ctx.fillStyle='#BF360C';
+  ctx.fillText('PANIC', W/2, VH/2-56);
+  ctx.shadowBlur=0;
+
+  ft('🛶  A Frogger-ish Canoe Crossing Simulator  🛶', W/2, VH/2-10, 13, '#546E7A');
+
+  // Mini canoe preview
+  ctx.save(); ctx.translate(W/2, VH/2+46);
+  ctx.fillStyle='#7C4C18'; ctx.strokeStyle='#C8922A'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.ellipse(0,0,95,20,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  for (let gx=-75;gx<=75;gx+=22) {
+    ctx.strokeStyle='rgba(200,146,42,0.32)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(gx,-13); ctx.lineTo(gx,13); ctx.stroke();
+  }
+  em('🧍',0,4,24); ctx.restore();
+
+  // Controls panel
+  const cy=VH/2+118;
+  rr(W/2-248, cy-24, 496, 118, 9, '#EEF7FF', '#BBDEFB', 1.5);
+  ft('↑ ↓ ← →  MOVE            SPACE  PIVOT 90°',       W/2, cy,    14, '#1565C0');
+  ft('Navigate forests  ·  Dodge traffic  ·  Cross the map', W/2, cy+24, 12, '#546E7A');
+  ft('▦ Pivot-barrier signs = PIVOT-ONLY gap!',         W/2, cy+46, 12, '#BF360C');
+  ft('🌲 Trees & 🪨 Rocks = block movement, no death',  W/2, cy+68, 12, '#2E7D32');
+
+  if (Math.floor(Date.now()/500)%2===0) {
+    ctx.shadowColor='#4CAF50'; ctx.shadowBlur=8;
+    ft('▶  PRESS SPACE OR CLICK TO START  ◀', W/2, cy+100, 16, '#2E7D32');
+    ctx.shadowBlur=0;
+  }
+
+  // Hitbox diagram
+  const dY=VH-72;
+  ft('Hitbox size:', W/2, dY-10, 11.5, '#78909C');
+  ctx.strokeStyle='rgba(230,100,0,0.8)'; ctx.lineWidth=2;
+  ctx.strokeRect(W/2-196, dY+2, 116, 44);
+  ft('← 116px wide (default)', W/2-196+58, dY+24, 8.5, 'rgba(180,80,0,0.9)');
+  ctx.strokeStyle='rgba(2,119,189,0.8)';
+  ctx.strokeRect(W/2+112, dY, 44, 58);
+  ft('↕ 116px', W/2+134, dY+26, 9, 'rgba(2,119,189,0.9)');
+  ft('(pivot)', W/2+134, dY+44, 9, 'rgba(2,119,189,0.9)');
+
+  em('🦉', 36, VH-34, 40);
+  ft('...watching.', 38, VH-10, 10, '#78909C');
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  GAME OVER SCREEN
+// ═══════════════════════════════════════════════════════════════════
+function spawnDeathParticles() {
+  deathParticles=[];
+  for (let i=0;i<22;i++) {
+    const ang=Math.random()*Math.PI*2, spd=1.4+Math.random()*3.5;
+    deathParticles.push({
+      x:W/2, y:VH*0.44,
+      vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd-1.2,
+      life:70+Math.random()*40, maxLife:110,
+      emoji:['💥','⚡','🌊','💦','🛶','😱'][Math.floor(Math.random()*6)],
+    });
+  }
+}
+
+function drawGameOverScreen() {
+  ctx.fillStyle='rgba(252,245,237,0.97)'; ctx.fillRect(0,0,W,VH);
+  const vg=ctx.createRadialGradient(W/2,VH/2,60,W/2,VH/2,400);
+  vg.addColorStop(0,'transparent'); vg.addColorStop(1,'rgba(190,70,0,0.12)');
+  ctx.fillStyle=vg; ctx.fillRect(0,0,W,VH);
+
+  // Death particles
+  for (let i=deathParticles.length-1; i>=0; i--) {
+    const p=deathParticles[i];
+    p.x+=p.vx; p.y+=p.vy; p.vy+=0.09; p.life--;
+    if (p.life<=0) { deathParticles.splice(i,1); continue; }
+    ctx.globalAlpha=p.life/p.maxLife;
+    em(p.emoji,p.x,p.y,20);
+  }
+  ctx.globalAlpha=1;
+
+  // Big canvas-drawn owl
+  drawOwl(W/2, VH/2-192);
+
+  // Speech bubble
+  rr(W/2-180, VH/2-58, 360,56, 12, 'rgba(255,248,238,0.99)', '#BF360C', 2);
+  ctx.fillStyle='rgba(255,248,238,0.99)';
+  ctx.beginPath();
+  ctx.moveTo(W/2-18, VH/2-58); ctx.lineTo(W/2-8, VH/2-78);
+  ctx.lineTo(W/2+22, VH/2-58); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle='#BF360C'; ctx.lineWidth=2; ctx.stroke();
+  ft('I am DEEPLY and PROFOUNDLY',        W/2, VH/2-44, 14.5, '#BF360C');
+  ft('disappointed in you.    — The Owl', W/2, VH/2-26, 13.5, '#7B2D00');
+
+  ctx.shadowColor='#BF360C'; ctx.shadowBlur=10;
+  bt('GAME  OVER', W/2, VH/2+28, 50, '#BF360C');
+  ctx.shadowBlur=0;
+
+  const pct = Math.round((1-player.y/WH)*100);
+  ft(`You were ${pct}% of the way to the pool.`, W/2, VH/2+76, 14, '#5D4037');
+  ft(`Score: ${score}   |   Best: ${bestScore}`,  W/2, VH/2+98, 15, '#3E2723');
+
+  rr(W/2-132, VH/2+118, 264,50, 8, '#FBE9E7', '#BF360C', 2.5);
+  ft('🔄  RESTART  [ R / SPACE ]', W/2, VH/2+143, 15.5, '#BF360C');
+
+  const cors=[[14,14,'left','top'],[W-14,14,'right','top'],[14,VH-14,'left','bottom'],[W-14,VH-14,'right','bottom']];
+  for (const [cx2,cy2,ta,tb] of cors) {
+    ctx.font='26px serif'; ctx.textAlign=ta; ctx.textBaseline=tb; ctx.fillText('🦉',cx2,cy2);
+  }
+  ft('The owl will remember this.', W/2, VH-10, 11, '#A1887F');
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  VICTORY SCREEN
+// ═══════════════════════════════════════════════════════════════════
+function drawVictoryScreen() {
+  ctx.fillStyle='rgba(242,255,247,0.97)'; ctx.fillRect(0,0,W,VH);
+  const t=Date.now()/1000;
+
+  // Pool ripples
+  for (let r=0; r<6; r++) {
+    const ph=(t*20+r*16)%48, rx2=100+ph*3.5;
+    const al=Math.max(0,.5-r*.07-ph*.007);
+    ctx.strokeStyle=`rgba(21,101,192,${al})`; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.ellipse(W/2,148,rx2,rx2*.36,0,0,Math.PI*2); ctx.stroke();
+  }
+  ctx.save(); ctx.shadowColor='#1565c0'; ctx.shadowBlur=20;
+  ctx.fillStyle='#1976D2';
+  ctx.beginPath(); ctx.ellipse(W/2,148,178,52,0,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle='#64B5F6'; ctx.lineWidth=4;
+  ctx.beginPath(); ctx.ellipse(W/2,148,178,52,0,0,Math.PI*2); ctx.stroke();
+  ctx.strokeStyle='rgba(100,181,246,0.2)'; ctx.lineWidth=10;
+  ctx.beginPath(); ctx.ellipse(W/2,148,188,62,0,0,Math.PI*2); ctx.stroke();
+  em('🏊',W/2,148,50); em('🎉',W/2-118,132,30); em('🎉',W/2+118,132,30);
+
+  ctx.shadowColor='#1B5E20'; ctx.shadowBlur=18;
+  bt('YOU MADE IT!', W/2, 232, 52, '#1B5E20');
+  ctx.shadowBlur=0;
+  ft('The pool is exactly as disappointing as advertised.', W/2, 292, 14.5, '#2E7D32');
+  ft('Totally worth it.   🎊', W/2, 315, 15, '#388E3C');
+  ctx.shadowColor='#E65100'; ctx.shadowBlur=6;
+  bt(`🏅  SCORE: ${score}   |   BEST: ${bestScore}`, W/2, 364, 21, '#E65100');
+  ctx.shadowBlur=0;
+
+  const orbs=['🎉','🛶','🏊','🎊','🌊','🛶','🎉','🏅'];
+  for (let i=0;i<orbs.length;i++) {
+    const ang=(i/orbs.length)*Math.PI*2+t*.85;
+    em(orbs[i], W/2+Math.cos(ang)*205, 432+Math.sin(ang)*30, 28);
+  }
+  ctx.shadowColor='#1B5E20'; ctx.shadowBlur=8;
+  rr(W/2-140,480,280,50,8,'#E8F5E9','#4CAF50',2.5); ctx.shadowBlur=0;
+  ft('▶  PLAY AGAIN  [ SPACE ]', W/2, 505, 15.5, '#1B5E20');
+
+  em('🦉', W/2, VH-44, 52);
+  ft('The owl is... mildly less disappointed.', W/2, VH-10, 12, '#388E3C');
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  GAME LOOP
+// ═══════════════════════════════════════════════════════════════════
+let lastTs = 0;
+
+function loop(ts) {
+  const dt = Math.min(((ts-lastTs)/1000)*60, 3.2);
+  lastTs = ts;
+  ctx.clearRect(0,0,W,VH);
+
+  if (state==='start') {
+    drawStartScreen();
+
+  } else if (state==='playing') {
+    updateObstacles(dt);
+    updatePlayer(dt);
+    updateCamera();
+    score = Math.max(score, Math.round((1-player.y/WH)*100));
+
+    // Draw world with camera scroll
+    ctx.save();
+    ctx.translate(0, -cameraY);
+    drawBackground();
+    drawImmovables();
+    drawObstacles();
+    drawPlayer();
+    ctx.restore();
+
+    drawHUD();
+
+    if (checkMovingCollision()) {
+      bestScore=Math.max(bestScore,score); state='gameover'; deathSpawned=false;
+    } else if (checkWin()) {
+      score+=100; bestScore=Math.max(bestScore,score); state='victory';
+    }
+
+  } else if (state==='gameover') {
+    if (!deathSpawned) { spawnDeathParticles(); deathSpawned=true; }
+    drawGameOverScreen();
+
+  } else if (state==='victory') {
+    drawVictoryScreen();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
